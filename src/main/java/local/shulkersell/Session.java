@@ -29,7 +29,8 @@ class Session {
     private final Config config;
     private final List<Runnable> labels = new ArrayList<>();
     private State state;
-    private int wait = 10, source = -1, before, selling;
+    private int wait = 2, lastLeft = -1, timeout, selling, sold;
+    private boolean approved; // in diesem Menü schon bestätigt
     private String total = "?";
 
     Session(AbstractContainerScreen<?> screen, Config config) {
@@ -70,6 +71,7 @@ class Session {
     private void toggle(List<AbstractWidget> widgets, String name, Supplier<Boolean> value, Runnable flip) {
         row(widgets, () -> name + ": " + (value.get() ? "AN" : "AUS"), () -> true, () -> {
             flip.run();
+            approved = false;
             config.save();
             // Nach einer Änderung nie von selbst weiterverkaufen
             if (state != State.SOLD) state = State.IDLE;
@@ -108,7 +110,7 @@ class Session {
         for (Slot slot : screen.getMenu().slots) {
             boolean inInventory = slot.container instanceof Inventory;
             if (top ? (inInventory || slot.index >= TOP) : !inInventory) continue;
-            if (onlyAllowed ? allowed(slot.getItem()) : isShulker(slot.getItem())) n++;
+            if (onlyAllowed ? allowed(slot.getItem()) : isShulker(slot.getItem())) n += slot.getItem().getCount();
         }
         return n;
     }
@@ -170,10 +172,12 @@ class Session {
             case START -> {
                 if (hopper() == null) stop("Kein Trichter");
                 else if (!screen.getMenu().getCarried().isEmpty()) stop("Cursor nicht leer");
-                else { result = "–"; source = -1; state = State.INSERT; }
+                else { result = "–"; lastLeft = -1; state = State.INSERT; }
             }
             case INSERT -> insert();
             case CHECK_TOTAL -> {
+                // nur so lange warten, bis Total da ist
+                if (config.autoSell && !positive(total) && --timeout > 0) return;
                 selling = count(true, false);
                 if (selling == 0) state = State.IDLE;
                 else if (!config.autoSell) stop("Selbst verkaufen");
@@ -184,34 +188,42 @@ class Session {
             }
             default -> {
                 if (state == State.SOLD) {
-                    result = count(true, false) == 0 ? "Verkauft: " + selling : "Fehler: noch oben";
+                    if (count(true, false) != 0 && --timeout > 0) return;
                     state = State.IDLE;
+                    if (count(true, false) != 0) { result = "Fehler: noch oben"; return; }
+                    sold += selling;
+                    result = "Verkauft: " + sold;
+                    // Nächste Runde, falls noch Shulker im Inventar sind
+                    if (config.autoInsert && count(false, true) > 0) {
+                        state = State.START;
+                        wait = 2;
+                    }
                 }
             }
         }
     }
 
+    /** Klickt alle passenden Shulker im selben Tick. */
     private void insert() {
-        AbstractContainerMenu menu = screen.getMenu();
-        if (source >= 0) { // letzten Klick prüfen
-            if (!menu.getSlot(source).getItem().isEmpty() || count(true, false) != before + 1) {
-                stop("Fehler: Einfügen");
-                return;
+        int left = count(false, true);
+        if (left > 0 && left != lastLeft) {
+            lastLeft = left;
+            timeout = 10;
+            List<Slot> slots = screen.getMenu().slots;
+            for (int i = 0; i < slots.size(); i++) {
+                Slot slot = slots.get(i);
+                if (slot.container instanceof Inventory && allowed(slot.getItem())) click(i, ContainerInput.QUICK_MOVE);
             }
-            source = -1;
-        }
-        for (int i = 0; i < menu.slots.size(); i++) {
-            Slot slot = menu.getSlot(i);
-            if (!(slot.container instanceof Inventory) || !allowed(slot.getItem())) continue;
-            before = count(true, false);
-            if (before >= TOP) break;
-            source = i;
-            click(i, ContainerInput.QUICK_MOVE);
-            wait = 4;
+            wait = 2;
             return;
         }
+        if (left > 0) { // nichts hat sich bewegt
+            if (--timeout > 0) return;
+            if (count(true, false) == 0) { stop("Klick ohne Wirkung"); return; }
+        }
         state = State.CHECK_TOTAL;
-        wait = 20; // Total aktualisieren lassen
+        timeout = 40;
+        wait = 2;
     }
 
     private boolean needsConfirm() {
@@ -223,12 +235,14 @@ class Session {
                     ItemContainerContents.EMPTY).equals(ItemContainerContents.EMPTY)) firstFilled = true;
         }
         if (firstFilled) result = "Inhalt wird mitverkauft!";
+        if (approved) return false;
         return firstFilled || (config.confirm && selling >= config.threshold);
     }
 
     private void confirmed() {
         selling = count(true, false);
         if (selling == 0 || !topIsSafe() || !positive(total)) { stop("Abgebrochen"); return; }
+        approved = true;
         config.filledConfirmed = true;
         config.save();
         sell();
@@ -239,7 +253,8 @@ class Session {
         if (hopper == null) { stop("Kein Trichter"); return; }
         result = "Geklickt: " + total;
         state = State.SOLD;
-        wait = 20;
+        timeout = 40;
+        wait = 2;
         click(hopper.index, ContainerInput.PICKUP);
     }
 
